@@ -1,0 +1,589 @@
+package io.github.hyperisland.xposed.hook.SystemUI.LiqudGlass
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.HardwareRenderer
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
+import android.graphics.RuntimeShader
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import io.github.hyperisland.xposed.logError
+import java.lang.ref.WeakReference
+import java.lang.reflect.Method
+import java.util.ArrayDeque
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+
+internal data class LiquidGlassConfig(
+    val enabled: Boolean,
+    val edgeWidth: Float,
+    val refraction: Float,
+    val highlight: Float,
+    val shadow: Float,
+    val lightDirection: Int,
+    val dispersion: Float,
+    val gyroscope: Boolean,
+    val hdrHighlight: Boolean,
+    val trueRefraction: Boolean,
+    val captureFps: Int,
+    val captureScale: Float,
+    val depthEffect: Float = 1f,
+) {
+    companion object {
+        fun disabled() = LiquidGlassConfig(
+            false, 0.16f, 0.16f, 0.42f, 0.14f, 243, 0.18f,
+            false, false, false, 20, 0.3f,
+        )
+    }
+}
+
+/**
+ * Draws directional rim lighting over the native backdrop blur.
+ *
+ * Keeps the same geometry and edge highlight for native backdrop and screen capture refraction.
+ */
+internal class LiquidGlassDrawable(
+    context: Context,
+    host: View,
+    private val child: Drawable,
+    private val inset: Int,
+    initialConfig: LiquidGlassConfig,
+) : Drawable(), Drawable.Callback {
+
+    private val context = context
+    private val hostView = WeakReference(host)
+    private var contentView: WeakReference<View>? = null
+    private val visibleRect = Rect()
+    private val glassRect = RectF()
+    private val refractionShader = runCatching { RuntimeShader(REFRACTION_SHADER) }.getOrNull()
+    private val refractionPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        shader = refractionShader
+    }
+    private val edgeHighlight = LiquidGlassEdgeHighlight(context, host)
+    private val screenCapture = RefractiveScreenCapture(
+        host,
+        ::applySystemBlur,
+        ::onScreenCaptured,
+    )
+    private var backdrop: Os4LiquidGlassBackdrop? = null
+    private var checkedBackdropSupport = false
+    private var cornerRadius = 0f
+    private var lightX = DEFAULT_LIGHT_X
+    private var lightY = DEFAULT_LIGHT_Y
+    private var drawableAlpha = 1f
+    private var currentFrame: Bitmap? = null
+    private val retiredFrames = ArrayDeque<Bitmap>()
+    private val frameReleaseHandler = Handler(Looper.getMainLooper())
+    private val blurResourceLock = Any()
+    private val blurNode = RenderNode("HyperIslandSystemBlur")
+    private var blurEffectRadius = -1f
+    private var blurEffect: RenderEffect? = null
+    @Volatile
+    private var backgroundBlurRadius = 0f
+    private var blendColor = Color.TRANSPARENT
+    private var loggedFirstDraw = false
+    private var config = initialConfig
+    private var tiltAttached = false
+
+    init {
+        child.callback = this
+        screenCapture.updateSettings(config.captureFps, config.captureScale)
+        applyFixedLightDirection()
+        updateTiltRegistration()
+        updateCaptureState()
+    }
+
+    fun setCornerRadius(radius: Float) {
+        val value = radius.coerceAtLeast(0f)
+        if (cornerRadius == value) return
+        cornerRadius = value
+        updateCaptureState()
+        invalidateSelf()
+    }
+
+    fun setContentView(view: View) {
+        if (contentView?.get() === view) return
+        contentView = WeakReference(view)
+        updateCaptureState()
+    }
+
+    fun setBackgroundBlurRadius(radius: Float) {
+        val value = radius.coerceAtLeast(0f)
+        if (backgroundBlurRadius == value) return
+        backgroundBlurRadius = value
+        invalidateSelf()
+        hostView.get()?.postInvalidateOnAnimation()
+    }
+
+    fun setBlendColor(color: Int) {
+        if (blendColor == color) return
+        blendColor = color
+        invalidateSelf()
+        hostView.get()?.postInvalidateOnAnimation()
+    }
+
+    fun updateConfig(value: LiquidGlassConfig) {
+        if (config == value) return
+        config = value
+        screenCapture.updateSettings(config.captureFps, config.captureScale)
+        applyFixedLightDirection()
+        updateTiltRegistration()
+        updateCaptureState()
+        invalidateSelf()
+        hostView.get()?.postInvalidateOnAnimation()
+    }
+
+    private fun applyFixedLightDirection() {
+        val angle = config.lightDirection * PI.toFloat() / 180f
+        setLightDirection(cos(angle), sin(angle))
+    }
+
+    private fun updateTiltRegistration() {
+        val shouldAttach = config.enabled && config.gyroscope
+        if (shouldAttach == tiltAttached) return
+        tiltAttached = shouldAttach
+        if (shouldAttach) {
+            runCatching { LiquidGlassTiltController.attach(context, this) }
+        } else {
+            runCatching { LiquidGlassTiltController.detach(this) }
+        }
+    }
+
+    private fun updateCaptureState(): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            hostView.get()?.post { updateCaptureState() }
+            return false
+        }
+        val canCapture = shouldCaptureNow()
+        if (!canCapture) {
+            screenCapture.updateViewSnapshot(false)
+            stopCapture()
+            return false
+        }
+        if (!checkedBackdropSupport) {
+            checkedBackdropSupport = true
+            backdrop = hostView.get()?.let { Os4LiquidGlassBackdrop.create(it, ::shouldCaptureNow) }
+        }
+        backdrop?.prepare(trueRefractionBlurRadius())
+        if (backdrop?.failed != false && refractionShader != null) {
+            screenCapture.updateViewSnapshot(true)
+            screenCapture.start()
+        }
+        return true
+    }
+
+    private fun stopCapture() {
+        backdrop?.stop()
+        screenCapture.stop()
+        currentFrame?.let(::retireFrameLater)
+        currentFrame = null
+        while (retiredFrames.isNotEmpty()) retireFrameLater(retiredFrames.removeFirst())
+    }
+
+    private fun shouldCaptureNow(): Boolean {
+        if (!config.enabled || !config.trueRefraction) return false
+        if (!isVisible || drawableAlpha <= 0f || bounds.isEmpty) return false
+        val host = hostView.get() ?: return false
+        val content = contentView?.get() ?: return false
+        return isActuallyVisible(host) && isActuallyVisible(content)
+    }
+
+    private fun isActuallyVisible(view: View): Boolean {
+        if (!view.isAttachedToWindow || !view.isShown || view.windowVisibility != View.VISIBLE ||
+            view.width <= 0 || view.height <= 0 || !view.getGlobalVisibleRect(visibleRect)
+        ) return false
+        var current: View? = view
+        while (current != null) {
+            if (current.alpha <= 0.01f) return false
+            current = current.parent as? View
+        }
+        return true
+    }
+
+    private fun onScreenCaptured(
+        bitmap: Bitmap,
+        scaleX: Float,
+        scaleY: Float,
+        cropX: Float,
+        cropY: Float,
+    ) {
+        val runtimeShader = refractionShader ?: return
+        val previousFrame = currentFrame
+        currentFrame = bitmap
+        runtimeShader.setInputShader(
+            "uContent",
+            BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP),
+        )
+        runtimeShader.setFloatUniform("uCaptureScale", scaleX, scaleY)
+        runtimeShader.setFloatUniform("uCaptureOrigin", cropX, cropY)
+        if (previousFrame !== bitmap && previousFrame?.isRecycled == false) {
+            retiredFrames.addLast(previousFrame)
+            if (retiredFrames.size > RETAINED_FRAME_COUNT) {
+                retiredFrames.removeFirst().recycle()
+            }
+        }
+        hostView.get()?.postInvalidateOnAnimation()
+    }
+
+    private fun retireFrameLater(bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
+        frameReleaseHandler.postDelayed(
+            { if (!bitmap.isRecycled) bitmap.recycle() },
+            STOPPED_FRAME_RELEASE_DELAY_MS,
+        )
+    }
+
+    @SuppressLint("BlockedPrivateApi")
+    private fun applySystemBlur(bitmap: Bitmap): Bitmap {
+        val radius = trueRefractionBlurRadius()
+        if (radius <= 0f || bitmap.isRecycled) return bitmap
+        val blurred = runCatching {
+            synchronized(blurResourceLock) {
+                blurNode.setPosition(0, 0, bitmap.width, bitmap.height)
+                val recordingCanvas = blurNode.beginRecording(bitmap.width, bitmap.height)
+                recordingCanvas.drawBitmap(bitmap, 0f, 0f, null)
+                blurNode.endRecording()
+                if (blurEffect == null || blurEffectRadius != radius) {
+                    blurEffectRadius = radius
+                    blurEffect = RenderEffect.createBlurEffect(
+                        radius,
+                        radius,
+                        Shader.TileMode.CLAMP,
+                    )
+                    blurNode.setRenderEffect(blurEffect)
+                }
+                try {
+                    createHardwareBitmapMethod.invoke(
+                        null,
+                        blurNode,
+                        bitmap.width,
+                        bitmap.height,
+                    ) as? Bitmap
+                        ?: error("HardwareRenderer.createHardwareBitmap returned no bitmap")
+                } finally {
+                    blurNode.discardDisplayList()
+                }
+            }
+        }.onFailure { error ->
+            logError("HyperIsland[TrueRefraction] system blur failed: ${error.message}")
+        }.getOrNull() ?: return bitmap
+        if (blurred !== bitmap && !bitmap.isRecycled) bitmap.recycle()
+        return blurred
+    }
+
+    /** Updated by the shared pose sensor listener while this drawable is active. */
+    fun setLightDirection(x: Float, y: Float) {
+        val length = hypot(x, y).coerceAtLeast(0.0001f)
+        lightX = x / length
+        lightY = y / length
+        invalidateSelf()
+        hostView.get()?.postInvalidateOnAnimation()
+    }
+
+    fun applyTilt(x: Float, y: Float) {
+        val angle = config.lightDirection * PI.toFloat() / 180f
+        setLightDirection(
+            cos(angle) - x * TILT_STRENGTH,
+            sin(angle) + y * TILT_STRENGTH,
+        )
+    }
+
+    override fun onBoundsChange(bounds: Rect) {
+        child.bounds = bounds
+        if (updateGlassRect(bounds)) updateCaptureRegion()
+        updateCaptureState()
+    }
+
+    override fun draw(canvas: Canvas) {
+        val canCapture = updateCaptureState()
+        if (!loggedFirstDraw) {
+            loggedFirstDraw = true
+        }
+        if (!updateGlassRect(bounds)) {
+            edgeHighlight.hide()
+            child.draw(canvas)
+            return
+        }
+        updateCaptureRegion()
+
+        val width = glassRect.width()
+        val height = glassRect.height()
+        val radius = cornerRadius.coerceAtMost(minOf(width, height) / 2f)
+        val drewBackdrop = canCapture && backdrop?.draw(
+            canvas, glassRect, radius, config, blendColor, drawableAlpha,
+        ) == true
+        val hasCaptureFrame = config.enabled && config.trueRefraction && screenCapture.hasFrame &&
+            canvas.isHardwareAccelerated && refractionShader != null
+        val drewTrueRefraction = drewBackdrop || hasCaptureFrame && runCatching {
+            drawTrueRefraction(canvas, width, height, radius)
+        }.onFailure { error ->
+            logError("HyperIsland[TrueRefraction] render failed: ${error.message}")
+        }.getOrDefault(false)
+        if (!drewTrueRefraction) {
+            // Native backdrop blur is only needed while capture is unavailable or
+            // true-refraction rendering fails; otherwise it would be fully covered.
+            child.draw(canvas)
+        }
+        if (config.enabled) {
+            edgeHighlight.draw(
+                canvas,
+                LiquidGlassEdgeState(
+                    bounds = glassRect,
+                    cornerRadius = radius,
+                    lightX = lightX,
+                    lightY = lightY,
+                    edgeWidth = (height * config.edgeWidth).coerceAtLeast(1f),
+                    highlight = config.highlight * drawableAlpha,
+                    shadow = config.shadow * drawableAlpha,
+                    refraction = if (drewBackdrop || config.trueRefraction && screenCapture.hasFrame) {
+                        0f
+                    } else {
+                        config.refraction
+                    },
+                    dispersion = config.dispersion,
+                    hdrEnabled = config.hdrHighlight,
+                ),
+            )
+        } else {
+            edgeHighlight.hide()
+        }
+    }
+
+    private fun drawTrueRefraction(
+        canvas: Canvas,
+        width: Float,
+        height: Float,
+        radius: Float,
+    ): Boolean {
+        if (!config.trueRefraction || !screenCapture.hasFrame || !canvas.isHardwareAccelerated) {
+            return false
+        }
+        val runtimeShader = refractionShader ?: return false
+        currentFrame?.takeIf { !it.isRecycled } ?: return false
+        runtimeShader.setFloatUniform("uOrigin", glassRect.left, glassRect.top)
+        runtimeShader.setFloatUniform("uScreenOrigin", screenCapture.screenX, screenCapture.screenY)
+        runtimeShader.setFloatUniform("uSize", width, height)
+        runtimeShader.setFloatUniform("uCornerRadius", radius)
+        runtimeShader.setFloatUniform(
+            "uRefractionHeight",
+            (minOf(width, height) * config.edgeWidth * 1.25f).coerceAtLeast(1f),
+        )
+        runtimeShader.setFloatUniform(
+            "uRefractionAmount",
+            -minOf(width, height) * config.refraction * 2f,
+        )
+        runtimeShader.setFloatUniform("uDepthEffect", config.depthEffect)
+        runtimeShader.setFloatUniform("uDispersion", config.dispersion * 0.12f)
+        runtimeShader.setFloatUniform(
+            "uBlendColor",
+            Color.red(blendColor) / 255f,
+            Color.green(blendColor) / 255f,
+            Color.blue(blendColor) / 255f,
+            Color.alpha(blendColor) / 255f,
+        )
+        refractionPaint.alpha = (drawableAlpha * 255f).toInt().coerceIn(0, 255)
+        canvas.drawRect(glassRect, refractionPaint)
+        return true
+    }
+
+    private fun updateCaptureRegion() {
+        if (backdrop?.failed == false) return
+        screenCapture.updateCaptureRegion(
+            glassRect,
+            trueRefractionBlurRadius() / config.captureScale.coerceAtLeast(0.1f),
+            minOf(glassRect.width(), glassRect.height()) * config.refraction * 2f,
+        )
+    }
+
+    private fun trueRefractionBlurRadius(): Float {
+        // True refraction exposes a dedicated 0..20 range in the UI. Keep this
+        // value in capture-texture pixels so capture quality does not weaken it.
+        return backgroundBlurRadius.coerceIn(0f, 20f)
+    }
+
+    private fun updateGlassRect(bounds: Rect): Boolean {
+        val safeInset = inset.coerceAtMost(minOf(bounds.width(), bounds.height()) / 2)
+        glassRect.set(
+            (bounds.left + safeInset).toFloat(),
+            (bounds.top + safeInset).toFloat(),
+            (bounds.right - safeInset).toFloat(),
+            (bounds.bottom - safeInset).toFloat(),
+        )
+        return !glassRect.isEmpty
+    }
+
+    override fun setAlpha(alpha: Int) {
+        child.alpha = alpha
+        drawableAlpha = alpha.coerceIn(0, 255) / 255f
+        if (drawableAlpha <= 0f) edgeHighlight.hide()
+        updateCaptureState()
+        invalidateSelf()
+    }
+
+    override fun setVisible(visible: Boolean, restart: Boolean): Boolean {
+        child.setVisible(visible, restart)
+        val changed = super.setVisible(visible, restart)
+        if (!visible) edgeHighlight.hide()
+        updateCaptureState()
+        return changed
+    }
+
+    fun hideEdgeHighlight() {
+        edgeHighlight.hide()
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        child.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+    override fun invalidateDrawable(who: Drawable) = invalidateSelf()
+
+    override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
+        scheduleSelf(what, `when`)
+    }
+
+    override fun unscheduleDrawable(who: Drawable, what: Runnable) {
+        unscheduleSelf(what)
+    }
+
+    fun release() {
+        if (tiltAttached) runCatching { LiquidGlassTiltController.detach(this) }
+        tiltAttached = false
+        edgeHighlight.release()
+        stopCapture()
+        backdrop?.release()
+        backdrop = null
+        screenCapture.release()
+        contentView = null
+        hostView.clear()
+        child.callback = null
+        callback = null
+        synchronized(blurResourceLock) {
+            blurNode.discardDisplayList()
+            blurNode.setRenderEffect(null)
+            blurEffect = null
+        }
+    }
+
+    private companion object {
+        const val DEFAULT_LIGHT_X = -0.45f
+        const val DEFAULT_LIGHT_Y = -0.89f
+        const val TILT_STRENGTH = 2.2f
+        const val RETAINED_FRAME_COUNT = 2
+        const val STOPPED_FRAME_RELEASE_DELAY_MS = 150L
+        val createHardwareBitmapMethod: Method by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            resolveCreateHardwareBitmapMethod()
+        }
+
+        @SuppressLint("BlockedPrivateApi")
+        fun resolveCreateHardwareBitmapMethod(): Method {
+            return HardwareRenderer::class.java.getDeclaredMethod(
+                "createHardwareBitmap",
+                RenderNode::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+        }
+
+        val REFRACTION_SHADER = """
+            uniform shader uContent;
+            uniform float2 uOrigin;
+            uniform float2 uScreenOrigin;
+            uniform float2 uCaptureScale;
+            uniform float2 uCaptureOrigin;
+            uniform float2 uSize;
+            uniform float uCornerRadius;
+            uniform float uRefractionHeight;
+            uniform float uRefractionAmount;
+            uniform float uDepthEffect;
+            uniform float uDispersion;
+            uniform float4 uBlendColor;
+
+            $LIQUID_GLASS_REFRACTION_GEOMETRY
+
+            half4 sampleContent(float2 screenCoord) {
+                half4 content = uContent.eval(
+                    (screenCoord - uCaptureOrigin) * uCaptureScale
+                );
+                return half4(
+                    mix(content.rgb, half3(uBlendColor.rgb), half(uBlendColor.a)),
+                    content.a
+                );
+            }
+
+            half4 main(float2 fragCoord) {
+                float2 halfSize = uSize * 0.5;
+                float2 p = fragCoord - uOrigin - halfSize;
+                float distance = sdRoundedBox(p, halfSize, uCornerRadius);
+                if (distance > 0.0) return half4(0.0);
+
+                float2 screenCoord = fragCoord + uScreenOrigin;
+                if (-distance >= uRefractionHeight) {
+                    half4 content = sampleContent(screenCoord);
+                    return half4(content.rgb, 1.0);
+                }
+
+                float depth = clamp(-min(distance, 0.0) / uRefractionHeight, 0.0, 1.0);
+                float fade = 1.0 - depth * depth * (3.0 - 2.0 * depth);
+                float displacement = refractionProfile(1.0 - depth, uDepthEffect) * uRefractionAmount * fade;
+                float2 centerDirection = normalize(p + float2(0.0001));
+                float2 normal = normalize(
+                    gradRoundedBox(p, halfSize, uCornerRadius) + fade * centerDirection
+                );
+                float2 refracted = screenCoord + normal * displacement;
+                float positionFactor = abs(p.x * p.y) /
+                    max(halfSize.x * halfSize.y, 1.0);
+                float2 dispersion = displacement * normal * uDispersion *
+                    (0.4 + 0.6 * positionFactor);
+                half red = sampleContent(refracted + dispersion).r;
+                half4 center = sampleContent(refracted);
+                half blue = sampleContent(refracted - dispersion).b;
+                return half4(half3(red, center.g, blue), 1.0);
+            }
+        """.trimIndent()
+    }
+}
+
+internal const val LIQUID_GLASS_REFRACTION_GEOMETRY = """
+    float sdRoundedBox(float2 p, float2 halfSize, float radius) {
+        float2 q = abs(p) - halfSize + float2(radius);
+        return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+    }
+
+    float2 gradRoundedBox(float2 p, float2 halfSize, float radius) {
+        float2 q = abs(p) - halfSize + float2(radius);
+        float2 s = sign(p);
+        s.x = s.x == 0.0 ? 1.0 : s.x;
+        s.y = s.y == 0.0 ? 1.0 : s.y;
+        if (q.x >= 0.0 || q.y >= 0.0) {
+            return s * normalize(max(q, 0.0) + float2(0.0001));
+        }
+        float gx = step(q.y, q.x);
+        return s * float2(gx, 1.0 - gx);
+    }
+
+    float refractionProfile(float x, float depthEffect) {
+        float k = max(1.0 - x * x, 0.0);
+        // 1.0 keeps the original circular profile.
+        if (depthEffect == 1.0) return 1.0 - sqrt(k);
+        return 1.0 - pow(k, 0.25 + 0.25 * depthEffect);
+    }
+"""
